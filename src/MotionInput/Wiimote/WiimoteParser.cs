@@ -1,7 +1,7 @@
 // src/MotionInput/Wiimote/WiimoteParser.cs
 namespace MotionInput.Wiimote;
 
-/// <summary>Raw, uncalibrated accelerometer counts straight off the wire.</summary>
+/// <summary>Raw, uncalibrated accelerometer counts straight off the wire, 0..1023.</summary>
 /// <param name="X">Raw X count.</param>
 /// <param name="Y">Raw Y count.</param>
 /// <param name="Z">Raw Z count.</param>
@@ -65,7 +65,7 @@ public static class WiimoteParser
         RawAccel accel = RawAccel.Zero;
         if (hasAccel && report.Length >= ReportLayout.AccelOffset + ReportLayout.AccelLength)
         {
-            accel = DecodeAccel(report);
+            accel = DecodeAccel(report, rawButtons);
         }
 
         int irCount = 0;
@@ -100,19 +100,32 @@ public static class WiimoteParser
         };
     }
 
-    /// <summary>Decodes the two core button bytes.</summary>
+    /// <summary>Decodes the two core button bytes, masking off the accelerometer low bits.</summary>
     /// <param name="rawButtons">Little-endian button field.</param>
     /// <returns>Button flags.</returns>
     public static ButtonState DecodeButtons(ushort rawButtons) =>
         (ButtonState)(rawButtons & ButtonBits.ButtonMask);
 
-    /// <summary>Reads the accelerometer high bytes.</summary>
-    /// <param name="report">Full report including the report ID.</param>
-    /// <returns>Raw counts per axis.</returns>
-    private static RawAccel DecodeAccel(ReadOnlySpan<byte> report) => new(
-        report[ReportLayout.AccelOffset + 0],
-        report[ReportLayout.AccelOffset + 1],
-        report[ReportLayout.AccelOffset + 2]);
+    // FIX: the accelerometer is 10-bit, but only its top 8 bits live in bytes 3-5. The low bits
+    // are stuffed into the unused bits of the two button bytes, and v1 read the accel bytes
+    // alone. That quantised every axis to 8 bits, so a slow tilt moved in visible steps and the
+    // orientation filter had a noise floor it could not smooth away. Recombine them here:
+    //   X bits 1-0  <- button byte 1, bits 6-5   (full 2 bits)
+    //   Y bit  1    <- button byte 2, bit 5      (bit 0 is not transmitted)
+    //   Z bit  1    <- button byte 2, bit 6      (bit 0 is not transmitted)
+    // Y and Z therefore resolve to 9 bits, X to 10. Shifting the high byte up by 2 keeps all
+    // three axes on one 0..1023 scale so calibration constants apply uniformly.
+    private static RawAccel DecodeAccel(ReadOnlySpan<byte> report, ushort rawButtons)
+    {
+        int xLow = (rawButtons >> 5) & 0x03;
+        int yLow = (rawButtons >> 12) & 0x02;
+        int zLow = (rawButtons >> 13) & 0x02;
+
+        return new RawAccel(
+            (report[ReportLayout.AccelOffset + 0] << 2) | xLow,
+            (report[ReportLayout.AccelOffset + 1] << 2) | yLow,
+            (report[ReportLayout.AccelOffset + 2] << 2) | zLow);
+    }
 
     /// <summary>Battery level 0..1 from a 0x20 status report.</summary>
     /// <param name="report">Status report bytes.</param>
