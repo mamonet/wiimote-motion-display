@@ -15,6 +15,7 @@ public sealed class WiimoteDevice : IMotionSource
 {
     private const int ReadTimeoutMs = 1000;
     private const int WriteTimeoutMs = 500;
+    private const int MemoryReadTimeoutMs = 2000;
 
     private readonly IHidDevice _hid;
     private readonly IrSensitivity _sensitivity;
@@ -23,11 +24,20 @@ public sealed class WiimoteDevice : IMotionSource
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private readonly object _writeGate = new();
 
+    // Memory reads come back as 0x21 reports on the reader thread, so the request has to hand
+    // off to whoever asked.
+    private readonly object _memoryGate = new();
+    private TaskCompletionSource<byte[]>? _pendingMemoryRead;
+    private int _pendingMemoryLength;
+
     private AccelCalibration _calibration = AccelCalibration.Nominal;
     private Thread? _reader;
     private CancellationTokenSource? _cts;
     private MotionState _current;
     private ButtonState _previousButtons;
+    private float _battery = float.NaN;
+    private bool _rumble;
+    private int _ledMask;
     private bool _disposed;
 
     /// <summary>Creates a device over the given transport.</summary>
@@ -44,13 +54,17 @@ public sealed class WiimoteDevice : IMotionSource
 
     /// <inheritdoc/>
     public MotionCapabilities Capabilities =>
-        MotionCapabilities.Acceleration | MotionCapabilities.InfraredPointing;
+        MotionCapabilities.Acceleration | MotionCapabilities.InfraredPointing |
+        MotionCapabilities.Rumble | MotionCapabilities.Leds | MotionCapabilities.Battery;
 
     /// <inheritdoc/>
     public bool IsConnected { get; private set; }
 
     /// <inheritdoc/>
     public MotionState Current => Volatile.Read(ref _current);
+
+    /// <summary>Accelerometer calibration in use. Nominal until the EEPROM read succeeds.</summary>
+    public AccelCalibration Calibration => _calibration;
 
     /// <inheritdoc/>
     public event EventHandler<MotionStateEventArgs>? StateUpdated;
@@ -69,9 +83,6 @@ public sealed class WiimoteDevice : IMotionSource
 
         if (!_hid.IsOpen) _hid.Open();
 
-        await EnableIrAsync(cancellationToken).ConfigureAwait(false);
-        SetReportMode(InputReport.ButtonsAccelIr12, continuous: true);
-
         _cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         IsConnected = true;
 
@@ -83,6 +94,15 @@ public sealed class WiimoteDevice : IMotionSource
             Priority = ThreadPriority.AboveNormal,
         };
         _reader.Start();
+
+        // Buttons-only mode first so the 0x21 read replies are not competing with a full
+        // stream of IR reports.
+        SetReportMode(InputReport.Buttons, continuous: false);
+        await LoadCalibrationAsync(cancellationToken).ConfigureAwait(false);
+
+        await EnableIrAsync(cancellationToken).ConfigureAwait(false);
+        SetReportMode(InputReport.ButtonsAccelIr12, continuous: true);
+        RequestStatus();
     }
 
     /// <inheritdoc/>
@@ -100,18 +120,36 @@ public sealed class WiimoteDevice : IMotionSource
         _hid.Close();
     }
 
-    /// <summary>Not supported in this revision.</summary>
-    /// <param name="on">Ignored.</param>
+    /// <inheritdoc/>
     public void SetRumble(bool on)
     {
-        // Rumble not wired up yet.
+        _rumble = on;
+        Span<byte> report = stackalloc byte[ReportLayout.OutputReportLength];
+        report.Clear();
+        report[0] = OutputReport.Leds;
+        report[1] = (byte)(LedByte(_ledMask) | (on ? ReportModeFlags.Rumble : 0));
+        Write(report);
     }
 
-    /// <summary>Not supported in this revision.</summary>
-    /// <param name="mask">Ignored.</param>
+    /// <inheritdoc/>
     public void SetLeds(int mask)
     {
-        // LEDs not wired up yet.
+        _ledMask = mask & 0x0F;
+        Span<byte> report = stackalloc byte[ReportLayout.OutputReportLength];
+        report.Clear();
+        report[0] = OutputReport.Leds;
+        report[1] = LedByte(_ledMask);
+        Write(report);
+    }
+
+    /// <summary>Asks the remote for a 0x20 status report, which carries the battery level.</summary>
+    public void RequestStatus()
+    {
+        Span<byte> report = stackalloc byte[ReportLayout.OutputReportLength];
+        report.Clear();
+        report[0] = OutputReport.StatusRequest;
+        report[1] = 0x00;
+        Write(report);
     }
 
     /// <summary>Sets the data reporting mode.</summary>
@@ -125,6 +163,73 @@ public sealed class WiimoteDevice : IMotionSource
         report[1] = continuous ? ReportModeFlags.Continuous : (byte)0;
         report[2] = mode;
         Write(report);
+    }
+
+    /// <summary>Reads bytes from EEPROM or a register. Completes when the 0x21 replies arrive.</summary>
+    /// <param name="address">Source address; the top byte selects the space.</param>
+    /// <param name="length">Bytes to read, 1 to 16.</param>
+    /// <param name="cancellationToken">Cancels the wait.</param>
+    /// <returns>The bytes read.</returns>
+    /// <exception cref="TimeoutException">The remote did not reply.</exception>
+    public async Task<byte[]> ReadMemoryAsync(int address, int length, CancellationToken cancellationToken = default)
+    {
+        if (length is < 1 or > 16) throw new ArgumentOutOfRangeException(nameof(length));
+
+        TaskCompletionSource<byte[]> tcs;
+        lock (_memoryGate)
+        {
+            if (_pendingMemoryRead is not null)
+                throw new InvalidOperationException("A memory read is already in flight.");
+            tcs = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _pendingMemoryRead = tcs;
+            _pendingMemoryLength = length;
+        }
+
+        Span<byte> report = stackalloc byte[ReportLayout.OutputReportLength];
+        report.Clear();
+        report[0] = OutputReport.ReadMemory;
+        report[1] = (byte)((address >> 24) & 0xFF);
+        report[2] = (byte)((address >> 16) & 0xFF);
+        report[3] = (byte)((address >> 8) & 0xFF);
+        report[4] = (byte)(address & 0xFF);
+        report[5] = (byte)((length >> 8) & 0xFF);
+        report[6] = (byte)(length & 0xFF);
+        Write(report);
+
+        using var timeout = new CancellationTokenSource(MemoryReadTimeoutMs);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, cancellationToken);
+        await using (linked.Token.Register(() => tcs.TrySetCanceled()).ConfigureAwait(false))
+        {
+            try
+            {
+                return await tcs.Task.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+            {
+                throw new TimeoutException($"Memory read at 0x{address:X6} timed out.");
+            }
+            finally
+            {
+                lock (_memoryGate) { _pendingMemoryRead = null; }
+            }
+        }
+    }
+
+    private async Task LoadCalibrationAsync(CancellationToken token)
+    {
+        try
+        {
+            byte[] block = await ReadMemoryAsync(
+                MemoryMap.AccelCalibrationAddress,
+                MemoryMap.AccelCalibrationLength,
+                token).ConfigureAwait(false);
+            _calibration = AccelCalibration.FromEeprom(block);
+        }
+        catch (Exception ex) when (ex is TimeoutException or IOException)
+        {
+            // Nominal values give a usable if slightly biased tilt; better than refusing to run.
+            _calibration = AccelCalibration.Nominal;
+        }
     }
 
     private async Task EnableIrAsync(CancellationToken token)
@@ -177,6 +282,8 @@ public sealed class WiimoteDevice : IMotionSource
         Write(report);
     }
 
+    private static byte LedByte(int mask) => (byte)((mask & 0x0F) << LedBits.Shift);
+
     private void WriteSimple(byte reportId, byte value)
     {
         Span<byte> report = stackalloc byte[ReportLayout.OutputReportLength];
@@ -209,7 +316,6 @@ public sealed class WiimoteDevice : IMotionSource
             }
             catch (HidTimeoutException)
             {
-                // A quiet remote in on-change mode is normal; keep waiting.
                 continue;
             }
             catch (Exception) when (token.IsCancellationRequested)
@@ -225,8 +331,49 @@ public sealed class WiimoteDevice : IMotionSource
 
             if (read < 3) continue;
 
-            ProcessReport(buffer[..read], irPoints);
+            ReadOnlySpan<byte> report = buffer[..read];
+            switch (report[ReportLayout.ReportIdOffset])
+            {
+                case InputReport.Status:
+                    _battery = WiimoteParser.ParseBatteryLevel(report);
+                    break;
+                case InputReport.ReadData:
+                    CompleteMemoryRead(report);
+                    break;
+                case InputReport.Acknowledge:
+                    break;
+                default:
+                    ProcessReport(report, irPoints);
+                    break;
+            }
         }
+    }
+
+    // 0x21 layout: id, buttons(2), size/error nibble, address(2), then up to 16 data bytes.
+    private void CompleteMemoryRead(ReadOnlySpan<byte> report)
+    {
+        TaskCompletionSource<byte[]>? pending;
+        int expected;
+        lock (_memoryGate)
+        {
+            pending = _pendingMemoryRead;
+            expected = _pendingMemoryLength;
+        }
+
+        if (pending is null || report.Length < 7) return;
+
+        int error = report[3] & 0x0F;
+        if (error != 0)
+        {
+            pending.TrySetException(new IOException($"Memory read failed, error 0x{error:X}."));
+            return;
+        }
+
+        int size = ((report[3] >> 4) & 0x0F) + 1;
+        int available = Math.Min(Math.Min(size, expected), report.Length - 6);
+        if (available <= 0) return;
+
+        pending.TrySetResult(report.Slice(6, available).ToArray());
     }
 
     private void ProcessReport(ReadOnlySpan<byte> report, Span<IrPoint> irPoints)
@@ -251,6 +398,7 @@ public sealed class WiimoteDevice : IMotionSource
             PointerX = pointer.X,
             PointerY = pointer.Y,
             PointerValid = pointer.Valid,
+            Battery = _battery,
             Timestamp = now,
         };
 
