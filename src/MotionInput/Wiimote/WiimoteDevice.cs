@@ -36,6 +36,8 @@ public sealed class WiimoteDevice : IMotionSource
     private MotionState _current;
     private ButtonState _previousButtons;
     private float _battery = float.NaN;
+
+    // Guarded by _writeGate. Every outbound report re-asserts this.
     private bool _rumble;
     private int _ledMask;
     private bool _disposed;
@@ -65,6 +67,12 @@ public sealed class WiimoteDevice : IMotionSource
 
     /// <summary>Accelerometer calibration in use. Nominal until the EEPROM read succeeds.</summary>
     public AccelCalibration Calibration => _calibration;
+
+    /// <summary>True while the motor is commanded on.</summary>
+    public bool IsRumbling
+    {
+        get { lock (_writeGate) { return _rumble; } }
+    }
 
     /// <inheritdoc/>
     public event EventHandler<MotionStateEventArgs>? StateUpdated;
@@ -123,23 +131,31 @@ public sealed class WiimoteDevice : IMotionSource
     /// <inheritdoc/>
     public void SetRumble(bool on)
     {
-        _rumble = on;
         Span<byte> report = stackalloc byte[ReportLayout.OutputReportLength];
         report.Clear();
         report[0] = OutputReport.Leds;
-        report[1] = (byte)(LedByte(_ledMask) | (on ? ReportModeFlags.Rumble : 0));
-        Write(report);
+
+        lock (_writeGate)
+        {
+            _rumble = on;
+            report[1] = LedByte(_ledMask);
+            WriteLocked(report);
+        }
     }
 
     /// <inheritdoc/>
     public void SetLeds(int mask)
     {
-        _ledMask = mask & 0x0F;
         Span<byte> report = stackalloc byte[ReportLayout.OutputReportLength];
         report.Clear();
         report[0] = OutputReport.Leds;
-        report[1] = LedByte(_ledMask);
-        Write(report);
+
+        lock (_writeGate)
+        {
+            _ledMask = mask & 0x0F;
+            report[1] = LedByte(_ledMask);
+            WriteLocked(report);
+        }
     }
 
     /// <summary>Asks the remote for a 0x20 status report, which carries the battery level.</summary>
@@ -148,7 +164,6 @@ public sealed class WiimoteDevice : IMotionSource
         Span<byte> report = stackalloc byte[ReportLayout.OutputReportLength];
         report.Clear();
         report[0] = OutputReport.StatusRequest;
-        report[1] = 0x00;
         Write(report);
     }
 
@@ -185,16 +200,7 @@ public sealed class WiimoteDevice : IMotionSource
             _pendingMemoryLength = length;
         }
 
-        Span<byte> report = stackalloc byte[ReportLayout.OutputReportLength];
-        report.Clear();
-        report[0] = OutputReport.ReadMemory;
-        report[1] = (byte)((address >> 24) & 0xFF);
-        report[2] = (byte)((address >> 16) & 0xFF);
-        report[3] = (byte)((address >> 8) & 0xFF);
-        report[4] = (byte)(address & 0xFF);
-        report[5] = (byte)((length >> 8) & 0xFF);
-        report[6] = (byte)(length & 0xFF);
-        Write(report);
+        SendMemoryReadRequest(address, length);
 
         using var timeout = new CancellationTokenSource(MemoryReadTimeoutMs);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, cancellationToken);
@@ -213,6 +219,20 @@ public sealed class WiimoteDevice : IMotionSource
                 lock (_memoryGate) { _pendingMemoryRead = null; }
             }
         }
+    }
+
+    private void SendMemoryReadRequest(int address, int length)
+    {
+        Span<byte> report = stackalloc byte[ReportLayout.OutputReportLength];
+        report.Clear();
+        report[0] = OutputReport.ReadMemory;
+        report[1] = (byte)((address >> 24) & 0xFF);
+        report[2] = (byte)((address >> 16) & 0xFF);
+        report[3] = (byte)((address >> 8) & 0xFF);
+        report[4] = (byte)(address & 0xFF);
+        report[5] = (byte)((length >> 8) & 0xFF);
+        report[6] = (byte)(length & 0xFF);
+        Write(report);
     }
 
     private async Task LoadCalibrationAsync(CancellationToken token)
@@ -297,8 +317,28 @@ public sealed class WiimoteDevice : IMotionSource
     {
         lock (_writeGate)
         {
-            _hid.Write(report, WriteTimeoutMs);
+            WriteLocked(report);
         }
+    }
+
+    // FIX: bit 0 of the first payload byte of EVERY output report is the rumble motor, not just
+    // of the LED report. v2 built each report with that bit clear, so any SetLeds, SetReportMode,
+    // IR init write, status request, or memory read silently stopped a running motor; and the
+    // reverse, a SetRumble(true) followed by an unrelated write, gave a rumble that died after a
+    // few milliseconds for no visible reason. Because the reader and the caller both write, the
+    // bit also has to be re-asserted under the same lock that owns _rumble. This is the classic
+    // Wii Remote bug: it only shows up when two subsystems write concurrently, so it looks like
+    // flaky hardware. Every outbound report now goes through here and gets the current state
+    // stamped in.
+    private void WriteLocked(ReadOnlySpan<byte> report)
+    {
+        Span<byte> stamped = stackalloc byte[ReportLayout.OutputReportLength];
+        report[..Math.Min(report.Length, stamped.Length)].CopyTo(stamped);
+
+        if (_rumble) stamped[1] |= ReportModeFlags.Rumble;
+        else stamped[1] &= unchecked((byte)~ReportModeFlags.Rumble);
+
+        _hid.Write(stamped, WriteTimeoutMs);
     }
 
     private void ReadLoop(CancellationToken token)
@@ -336,6 +376,8 @@ public sealed class WiimoteDevice : IMotionSource
             {
                 case InputReport.Status:
                     _battery = WiimoteParser.ParseBatteryLevel(report);
+                    // A status report resets the reporting mode on the remote, so put it back.
+                    SetReportMode(InputReport.ButtonsAccelIr12, continuous: true);
                     break;
                 case InputReport.ReadData:
                     CompleteMemoryRead(report);
@@ -419,6 +461,10 @@ public sealed class WiimoteDevice : IMotionSource
     {
         if (_disposed) return;
         _disposed = true;
+
+        // Leave the motor off regardless of what the app last asked for.
+        try { if (IsConnected) SetRumble(false); } catch (IOException) { /* link already gone */ }
+
         Disconnect();
         _hid.Dispose();
     }
