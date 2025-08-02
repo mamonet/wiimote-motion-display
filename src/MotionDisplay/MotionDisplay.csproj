@@ -1,0 +1,29 @@
+<!-- src/MotionDisplay/MotionDisplay.csproj -->
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>12.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>MotionDisplay</AssemblyName>
+    <RootNamespace>MotionDisplay</RootNamespace>
+    <RollForward>Major</RollForward>
+    <!-- Primitives.cs draws everything from a 1x1 texture, so there is no .mgcb and no
+         content to deploy. The builder task stays referenced for when there is. -->
+    <TieredPGO>true</TieredPGO>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="MonoGame.Framework.DesktopGL" Version="3.8.1.303" />
+    <PackageReference Include="MonoGame.Content.Builder.Task" Version="3.8.1.303" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MotionInput\MotionInput.csproj" />
+  </ItemGroup>
+
+</Project>
