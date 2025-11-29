@@ -12,6 +12,20 @@ namespace MotionDisplay;
 /// side. No Wii Remote type is named anywhere in this project, so any source implementing the
 /// interface drives the same display unchanged.
 /// </summary>
+/// <remarks>
+/// <para>Sampling discipline. An earlier version read <see cref="IMotionSource.Current"/> in both
+/// Update and Draw, on the theory that a fresher pointer in Draw meant a more responsive cursor.
+/// It does the opposite. The source publishes on its own clock and the render loop runs on the
+/// display's, so the two rates drift against each other: some frames Draw picked up a snapshot
+/// Update had never seen and some frames it re-read the same one, and the pointer advanced in
+/// uneven steps. Visible as stutter whenever the frame rate was not a clean multiple of the report
+/// rate, which is most of the time.</para>
+/// <para>The fix is to sample exactly once per Update, keep the previous sample, and have Draw
+/// interpolate between the two by how far the frame sits into the current interval. Draw then
+/// consumes only state Update already saw, motion is smooth at any combination of frame rate and
+/// report rate, and simulation order stays deterministic. Draw performs no source reads at all.
+/// </para>
+/// </remarks>
 public sealed class MotionGame : Game
 {
     private static readonly Color[] Palette =
@@ -35,8 +49,16 @@ public sealed class MotionGame : Game
     private Hud _hud = null!;
 
     private MotionState _state;
+
+    // Pointer at the last two Update ticks, and the length of the interval between them.
+    // Draw interpolates across these; it never touches the source.
     private Vector2 _pointer;
+    private Vector2 _pointerPrev;
     private bool _pointerValid;
+    private bool _pointerValidPrev;
+    private float _tickLength = 1f / 60f;
+    private double _lastUpdateTime;
+
     private CanvasObject? _grabbed;
     private GestureKind _lastGesture = GestureKind.None;
     private int _colorIndex;
@@ -65,6 +87,13 @@ public sealed class MotionGame : Game
         Window.Title = "wiimote-motion-display";
         Window.ClientSizeChanged += (_, _) => _drawing?.OnResize();
     }
+
+    /// <summary>
+    /// Hook for sources that must be polled on the thread owning the window, such as
+    /// <see cref="MouseMotionSource"/>. Runs at the top of Update, before the snapshot is taken.
+    /// Hardware sources leave it null and publish from their own reader thread.
+    /// </summary>
+    public Action<double>? PollSource { get; init; }
 
     /// <summary>Canvas rectangle in pixels.</summary>
     private RectangleF CanvasBounds =>
@@ -96,8 +125,14 @@ public sealed class MotionGame : Game
         _now = gameTime.TotalGameTime.TotalSeconds;
         float dt = (float)gameTime.ElapsedGameTime.TotalSeconds;
 
-        // Non-blocking read of the last published snapshot.
+        PollSource?.Invoke(_now);
+
+        // The one and only read of the source per frame. Non-blocking: a plain read of the last
+        // published snapshot, so a slow or stalled device cannot stall the render loop.
         _state = _source.Current;
+
+        _tickLength = dt > 1e-5f ? dt : _tickLength;
+        _lastUpdateTime = _now;
         SamplePointer();
 
         _mapping.Begin();
@@ -133,10 +168,19 @@ public sealed class MotionGame : Game
     {
         GraphicsDevice.Clear(new Color(14, 16, 22));
 
+        // Fraction of the way from the previous Update tick to the one just taken. Clamped, so a
+        // long frame extrapolates no further than one tick ahead.
+        float alpha = _tickLength > 1e-5f
+            ? Math.Clamp((float)((gameTime.TotalGameTime.TotalSeconds - _lastUpdateTime) / _tickLength), 0f, 1f)
+            : 1f;
+
+        bool valid = _pointerValid && _pointerValidPrev;
+        Vector2 drawPointer = valid ? Vector2.Lerp(_pointerPrev, _pointer, alpha) : _pointer;
+
         _batch.Begin(blendState: BlendState.AlphaBlend);
         _drawing.Draw();
         DrawObjects();
-        DrawPointer();
+        DrawPointer(drawPointer, _pointerValid);
         _hud.Draw(_source, _state, _lastGesture, _objects.Count, new Vector2(16f, 16f));
         _batch.End();
 
@@ -154,6 +198,9 @@ public sealed class MotionGame : Game
 
     private void SamplePointer()
     {
+        _pointerPrev = _pointer;
+        _pointerValidPrev = _pointerValid;
+
         _pointerValid = _state.PointerValid && !float.IsNaN(_state.PointerX);
         if (!_pointerValid)
         {
@@ -163,6 +210,14 @@ public sealed class MotionGame : Game
         _pointer = new Vector2(
             _state.PointerX * GraphicsDevice.Viewport.Width,
             _state.PointerY * GraphicsDevice.Viewport.Height);
+
+        // Reacquiring after a dropout: snap rather than interpolate across the gap, otherwise the
+        // pointer slides in from wherever it was lost.
+        if (!_pointerValidPrev)
+        {
+            _pointerPrev = _pointer;
+        }
+
         _throw.Sample(_pointer, _now);
     }
 
@@ -276,17 +331,17 @@ public sealed class MotionGame : Game
         }
     }
 
-    private void DrawPointer()
+    private void DrawPointer(Vector2 at, bool valid)
     {
-        if (!_pointerValid)
+        if (!valid)
         {
             return;
         }
 
         Color c = _grabbed is not null ? Color.White : Palette[_colorIndex];
-        _prim.Circle(_pointer, _grabbed is not null ? 9f : 14f, c, 2f);
-        _prim.Crosshair(_pointer, 22f, new Color(c.R, c.G, c.B, (byte)150));
-        _prim.FillCircle(_pointer, 3f, Color.White);
+        _prim.Circle(at, _grabbed is not null ? 9f : 14f, c, 2f);
+        _prim.Crosshair(at, 22f, new Color(c.R, c.G, c.B, (byte)150));
+        _prim.FillCircle(at, 3f, Color.White);
     }
 
     private void ResetLayout()
